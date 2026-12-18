@@ -173,6 +173,13 @@ export function startFfmpeg(url: string, { spawn = childProcess.spawn, onData, o
   child.on('exit', (code, signal) => {
     exited = true;
     live.delete(child);
+    // The last video can still be in the pipe: hand it over before saying that ffmpeg is gone.
+    if (child.stdout!.readableEnded) { describeExit(code, signal); return; }
+    const t = setTimeout(() => describeExit(code, signal), 500);
+    child.stdout!.once('end', () => { clearTimeout(t); describeExit(code, signal); });
+  });
+
+  function describeExit(code: number | null, signal: NodeJS.Signals | null): void {
     // Converting failed in ffmpeg itself: it cannot decode the camera's codec (Fedora's ffmpeg-free has no HEVC decoder),
     // or the encoder it lists will not open (h264_nvenc with no NVIDIA card). Report it like "no encoder" so the camera
     // is switched to H.264 and the video is copied instead.
@@ -187,7 +194,7 @@ export function startFfmpeg(url: string, { spawn = childProcess.spawn, onData, o
       reason: classifyStderr(stderr),
       message: redact(lines.at(-1) || `ffmpeg exited (code ${code}${signal ? `, ${signal}` : ''})`),
     });
-  });
+  }
 
   return {
     stop() {
@@ -201,6 +208,18 @@ export function startFfmpeg(url: string, { spawn = childProcess.spawn, onData, o
       if (t.unref) t.unref();
     },
   };
+}
+
+/** Copies a recording into a normal MP4 (index at the front, no re-encoding), so players can seek in it. Never rejects. */
+export function tidyMp4(src: string, dst: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-i', src, '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', dst];
+    const child = childProcess.spawn(resolveBinary('ffmpeg'), args, { stdio: 'ignore' });
+    live.add(child);
+    const finish = (ok: boolean) => { live.delete(child); resolve(ok); };
+    child.on('error', () => finish(false));
+    child.on('exit', (code) => finish(code === 0));
+  });
 }
 
 // Runs ffprobe and resolves { ok, stdout }. Never rejects.

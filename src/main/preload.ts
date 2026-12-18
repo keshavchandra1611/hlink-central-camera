@@ -37,6 +37,12 @@ const api: Api = {
     stop: () => ipcRenderer.invoke('stream:stop'),
     onStatus: (cb) => { ipcRenderer.on('stream:status', (_e, status) => cb(status)); },
   },
+  recording: {
+    start: () => ipcRenderer.invoke('recording:start'),
+    stop: () => ipcRenderer.invoke('recording:stop'),
+    reveal: () => ipcRenderer.invoke('recording:reveal'),
+    onStatus: (cb) => { ipcRenderer.on('recording:status', (_e, status) => cb(status)); },
+  },
   settings: {
     get: (key) => ipcRenderer.invoke('settings:get', key),
     set: (key, value) => ipcRenderer.invoke('settings:set', key, value),

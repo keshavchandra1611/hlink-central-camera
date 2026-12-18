@@ -129,6 +129,16 @@ test('stderr in messages has credentials redacted', async () => {
   assert.ok(!(await exit).message.includes('secret'));
 });
 
+test('video still in the pipe when ffmpeg exits is delivered before the exit is reported', async () => {
+  const { spawn, calls } = fakeSpawn();
+  const order: string[] = [];
+  const done = new Promise<void>((resolve) => startFfmpeg('rtsp://x/11', { spawn: spawn as any, onData: (c) => order.push(String(c)), onExit: () => { order.push('exit'); resolve(); } }));
+  calls[0].child.emit('exit', 0, null);
+  setTimeout(() => calls[0].child.stdout.end('tail'), 10);
+  await done;
+  assert.deepStrictEqual(order, ['tail', 'exit']);
+});
+
 test('stop kills the child and does not report an exit', async () => {
   const { spawn, calls } = fakeSpawn();
   let exits = 0;

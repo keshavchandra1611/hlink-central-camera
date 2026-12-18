@@ -1,10 +1,11 @@
-import { app, BrowserWindow, ipcMain, safeStorage, nativeTheme } from 'electron';
+import { app, BrowserWindow, ipcMain, safeStorage, nativeTheme, shell } from 'electron';
 import path from 'node:path';
 import { createSettings, type SettingsStore } from './settings';
 import { discoverCameras } from './discovery';
 import { createStreamController } from './stream/controller';
 import { createStreamServer } from './stream/server';
-import { detectEncoder, startFfmpeg } from './stream/ffmpeg';
+import { detectEncoder, startFfmpeg, tidyMp4 } from './stream/ffmpeg';
+import { createRecorder, repairRecordings } from './stream/recorder';
 import { probeCodec, probePath } from './stream/rtsp';
 import { createBleChooser } from './ble-chooser';
 import { findCamera, searchRound } from './discovery/hds';
@@ -13,6 +14,7 @@ import type { DetectionSettings, ImageSettings, Result, SetTimeRequest, SetVideo
 
 let mainWin: BrowserWindow | null = null;
 let streamController: ReturnType<typeof createStreamController> | null = null;
+let recorder: ReturnType<typeof createRecorder> | null = null;
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -31,7 +33,7 @@ function createWindow(): BrowserWindow {
   mainWin = win;
   win.on('closed', () => {
     if (mainWin === win) mainWin = null;
-    if (streamController) streamController.stop();
+    stopStream();
   });
   win.loadFile(path.join(__dirname, '../renderer/index.html')); // built by Vite (npm run build)
   return win;
@@ -75,7 +77,7 @@ function registerSettingsIpc(): void {
   ipcMain.handle('settings:setCredentials', (_e, user: string, pass: string) => settings.setCredentials(user, pass));
   ipcMain.handle('settings:getCredentials', () => settings.getCredentials());
   ipcMain.handle('settings:clear', () => {
-    if (streamController) streamController.stop();
+    stopStream();
     hdsRun += 1; // cancel any running camera search
     const theme = settings.get('theme');
     settings.clear();
@@ -94,9 +96,38 @@ function registerSettingsIpc(): void {
     return mode;
   });
 
+  const recordingsDir = path.join(app.getPath('videos'), 'Desk Camera');
+  void repairRecordings(recordingsDir, tidyMp4); // after a crash or power cut
+  const rec = createRecorder({
+    dir: recordingsDir,
+    tidy: tidyMp4,
+    send: (status) => {
+      if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('recording:status', status);
+    },
+  });
+  recorder = rec;
+  ipcMain.handle('recording:start', () => rec.start());
+  ipcMain.handle('recording:stop', () => rec.stop());
+  ipcMain.handle('recording:reveal', () => {
+    const file = rec.lastFile();
+    if (file) shell.showItemInFolder(file);
+  });
+
+  // The recorder gets the same video pieces as the live view.
+  const startRecordable: typeof startFfmpeg = (url, opts = {}) => {
+    rec.newStream();
+    return startFfmpeg(url, {
+      ...opts,
+      onData: (chunk) => { opts.onData?.(chunk); rec.push(chunk); },
+      onExit: (info) => { rec.endStream(true); opts.onExit?.(info); },
+    });
+  };
+
   streamController = createStreamController({
-    makeServer: (hooks) => createStreamServer({ startFfmpeg, probeCodec, probeEncoder: detectEncoder, ...hooks }),
+    makeServer: (hooks) => createStreamServer({ startFfmpeg: startRecordable, probeCodec, probeEncoder: detectEncoder, ...hooks }),
     send: (event) => {
+      // The live view gave up, so the recording ends too. While reconnecting it waits and goes on in a new file.
+      if (event.state === 'error' || event.state === 'auth-required') void rec.stop();
       if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('stream:status', event);
     },
     getCredentials: () => settings.getCredentials(),
@@ -116,12 +147,13 @@ function registerSettingsIpc(): void {
   });
   ipcMain.handle('stream:start', async (_e, { ip }: { ip?: string } = {}) => {
     try {
+      void rec.stop(); // a recording belongs to one live view
       await streamController!.start({ ip });
     } catch (err) {
       if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('stream:status', { state: 'error', message: (err as Error).message });
     }
   });
-  ipcMain.handle('stream:stop', () => streamController!.stop());
+  ipcMain.handle('stream:stop', () => stopStream());
 
   // Camera settings (same calls as the camera's own web page). Writes only happen on an explicit Apply click.
   const cameraApi = createCameraApi();
@@ -213,8 +245,22 @@ app.whenReady().then(() => {
 
 function stopStream(): void {
   if (streamController) streamController.stop();
+  if (recorder) { void recorder.stop(); recorder.endStream(); }
 }
-app.on('before-quit', stopStream);
+
+// Quitting waits until a recording is saved, but never longer than this. The file plays even if it was not finished.
+const MAX_QUIT_WAIT_MS = 30000;
+let quitNow = false;
+app.on('before-quit', (event) => {
+  const saving = recorder?.busy() && !quitNow ? recorder : null;
+  stopStream();
+  if (!saving) return;
+  event.preventDefault();
+  void Promise.race([saving.stop(), new Promise((r) => setTimeout(r, MAX_QUIT_WAIT_MS))]).then(() => {
+    quitNow = true;
+    app.quit();
+  });
+});
 app.on('will-quit', stopStream);
 
 app.on('window-all-closed', () => {

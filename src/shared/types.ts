@@ -46,6 +46,18 @@ export interface StreamStatus {
   token?: string;
 }
 
+export interface RecordingStatus {
+  /** the user wants to record (also true while waiting for the video to start or come back) */
+  recording: boolean;
+  /** when the file being written now was started (milliseconds since 1970); missing while waiting for video */
+  startedAt?: number;
+  /** a finished file is still being saved */
+  saving: boolean;
+  /** name of the last saved file */
+  file?: string;
+  error?: string;
+}
+
 export interface VideoStream {
   chn: number;
   width: number;
@@ -210,6 +222,13 @@ export interface Api {
     start(ip: string): Promise<void>;
     stop(): Promise<void>;
     onStatus(cb: (status: StreamStatus) => void): void;
+  };
+  recording: {
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    /** Shows the last saved recording in Finder / Explorer / the file manager. */
+    reveal(): Promise<void>;
+    onStatus(cb: (status: RecordingStatus) => void): void;
   };
   settings: {
     get<T = unknown>(key: string): Promise<T | undefined | null>;

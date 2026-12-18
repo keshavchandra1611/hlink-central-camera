@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useCamera } from '../CameraContext';
-import { onStreamStatus } from '../lib/events';
+import { onRecordingStatus, onStreamStatus } from '../lib/events';
 import * as Player from '../lib/player';
+import type { RecordingStatus } from '../../shared/types';
+
+/** 75 seconds -> "01:15", one hour and more -> "1:00:00" */
+function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const two = (n: number) => String(n).padStart(2, '0');
+  const h = Math.floor(s / 3600);
+  return `${h ? `${h}:` : ''}${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
 
 export function LiveVideoTab() {
   const { selected } = useCamera();
@@ -13,6 +22,16 @@ export function LiveVideoTab() {
   const [isError, setIsError] = useState(false);
   const [user, setUser] = useState('');
   const [pass, setPass] = useState('');
+  const [playing, setPlaying] = useState(false);
+  const [rec, setRec] = useState<RecordingStatus>({ recording: false, saving: false });
+  const [now, setNow] = useState(0);
+
+  useEffect(() => onRecordingStatus((s) => { setNow(Date.now()); setRec(s); }), []);
+  useEffect(() => {
+    if (!rec.startedAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [rec.startedAt]);
 
   const say = (text: string, error = false) => { setStatus(text); setIsError(error); };
 
@@ -24,13 +43,15 @@ export function LiveVideoTab() {
     Player.stop();
     window.api.stream.stop().catch(() => {});
     setRunning(false);
+    setPlaying(false);
     setNeedsLogin(false);
     say('');
   }, [ip]);
 
   useEffect(() => onStreamStatus((ev) => {
+    if (ev.state !== 'live') setPlaying(false); // until the player says the video is live (again)
     if (ev.port && ev.token) {
-      if (video.current) Player.play({ video: video.current, port: ev.port, token: ev.token, onStatus: (s) => say(s, s.startsWith('error')) });
+      if (video.current) Player.play({ video: video.current, port: ev.port, token: ev.token, onStatus: (s) => { setPlaying(s === 'live'); say(s, s.startsWith('error')); } });
       return;
     }
     switch (ev.state) {
@@ -74,8 +95,14 @@ export function LiveVideoTab() {
     Player.stop();
     window.api.stream.stop().catch(() => {});
     setRunning(false);
+    setPlaying(false);
     setNeedsLogin(false);
     say('');
+  }
+
+  function toggleRecording() {
+    const call = rec.recording ? window.api.recording.stop() : window.api.recording.start();
+    call.catch((err: Error) => setRec((r) => ({ ...r, error: err.message })));
   }
 
   // Full screen for the video. Esc leaves it. Needs a click (a user gesture) to start.
@@ -102,6 +129,7 @@ export function LiveVideoTab() {
       <div className="row">
         <button id="live-start" disabled={running} onClick={start}>Start</button>
         <button id="live-stop" disabled={!running} onClick={stop}>Stop</button>
+        <button id="live-record" className={rec.recording ? 'danger' : undefined} disabled={!rec.recording && !playing} onClick={toggleRecording} title="Save the live video to a file (without sound)">{rec.recording ? '■ Stop recording' : '● Record'}</button>
         <button id="live-full" onClick={fullscreen} title="Show the video full screen (Esc to leave, or double-click the video)">Full screen</button>
         <span id="live-camera" className="muted">{ip ? `Camera: ${ip}` : 'No camera selected'}</span>
       </div>
@@ -114,6 +142,15 @@ export function LiveVideoTab() {
       )}
       <video id="live-video" ref={video} muted autoPlay playsInline onDoubleClick={fullscreen} />
       <p id="live-status" className={`muted${isError ? ' error' : ''}`} role="status">{status}</p>
+      {(rec.recording || rec.saving || rec.file || rec.error) && (
+        <div id="live-recording" className="row">
+          {rec.recording && <span className="error">{rec.startedAt ? `● Recording ${clock(now - rec.startedAt)}` : '● Waiting for video…'}</span>}
+          {rec.saving && <span className="muted">Saving the recording…</span>}
+          {rec.error && <span className="error" role="alert">{rec.error}</span>}
+          {rec.file && <span className="muted">Saved: {rec.file}</span>}
+          {rec.file && <button id="live-reveal" onClick={() => { window.api.recording.reveal().catch(() => {}); }}>Show in folder</button>}
+        </div>
+      )}
     </div>
   );
 }
