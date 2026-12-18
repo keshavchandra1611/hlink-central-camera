@@ -31,6 +31,7 @@ const api: Api = {
   },
   discovery: {
     run: () => ipcRenderer.invoke('discovery:run'),
+    check: (ip) => ipcRenderer.invoke('discovery:check', ip),
   },
   stream: {
     start: (ip) => ipcRenderer.invoke('stream:start', { ip }),

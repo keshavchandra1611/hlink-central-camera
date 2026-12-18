@@ -1,5 +1,5 @@
 import * as subnetMod from './subnet';
-import { sweepPort } from './sweep';
+import { sweepPort, tcpConnect } from './sweep';
 import { browseMdns } from './mdns';
 import { probeOnvif } from './onvif';
 import { searchRound } from './hds';
@@ -71,3 +71,31 @@ export async function discoverCameras(opts: DiscoverOptions = {}): Promise<Disco
   return out;
 }
 
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+export interface CheckOptions {
+  /** asks only this address for its camera ID */
+  hds?: (ip: string) => Promise<Found[]>;
+  /** is the video port open at this address? */
+  port?: (ip: string) => Promise<boolean>;
+}
+
+/**
+ * Looks for a camera at one address the user typed (for a camera Discover does not find, such as one on another network).
+ * Throws with a message for the user when the text is not an address or nothing answers there.
+ */
+export async function checkCamera(typed: unknown, opts: CheckOptions = {}): Promise<DiscoveredCamera> {
+  const ip = String(typed ?? '').trim();
+  if (!IPV4.test(ip)) throw new Error('Type the camera\'s IP address, such as 192.168.1.50.');
+  const hds = opts.hds || ((target: string) => searchRound({ targets: [target], durationMs: 1500, resendMs: 500 }));
+  const port = opts.port || ((target: string) => tcpConnect(target, RTSP_PORT, 1500));
+  const [devices, open] = await Promise.all([hds(ip).catch(() => []), port(ip).catch(() => false)]);
+  const device = devices.find((d) => d.ip === ip);
+  if (!device && !open) throw new Error(`Nothing answered at ${ip}. Check the address, and that the camera is on and reachable from this computer.`);
+  const cam: DiscoveredCamera = { ip, sources: [...(device ? ['hds'] : []), ...(open ? ['rtsp'] : [])] };
+  if (device?.name) cam.name = device.name;
+  if (device?.uid) cam.uid = device.uid;
+  if (device?.mac) cam.mac = device.mac;
+  return cam;
+}

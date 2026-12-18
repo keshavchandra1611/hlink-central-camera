@@ -1,7 +1,7 @@
 import { app, BrowserWindow, ipcMain, safeStorage, nativeTheme, shell } from 'electron';
 import path from 'node:path';
 import { createSettings, type SettingsStore } from './settings';
-import { discoverCameras } from './discovery';
+import { checkCamera, discoverCameras } from './discovery';
 import { createStreamController } from './stream/controller';
 import { createStreamServer } from './stream/server';
 import { detectEncoder, startFfmpeg, tidyMp4 } from './stream/ffmpeg';
@@ -66,6 +66,14 @@ ipcMain.handle('discovery:run', async () => {
     return await discoverCameras();
   } catch (err) {
     return { cameras: [], error: (err as Error).message };
+  }
+});
+
+ipcMain.handle('discovery:check', async (_e, ip: unknown) => {
+  try {
+    return { ok: true, value: await checkCamera(ip) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
   }
 });
 

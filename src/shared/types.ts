@@ -217,6 +217,8 @@ export interface Api {
   };
   discovery: {
     run(): Promise<DiscoveryResult>;
+    /** Looks for a camera at one address the user typed. */
+    check(ip: string): Promise<Result<DiscoveredCamera>>;
   };
   stream: {
     start(ip: string): Promise<void>;

@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import type { DiscoveredCamera } from '../../shared/types';
 import { useCamera } from '../CameraContext';
-import { isIdentifiedCamera } from '../lib/cameras';
+import { byIp, isIdentifiedCamera } from '../lib/cameras';
 
 type Tab = 'cams' | 'other';
 
@@ -47,6 +47,7 @@ export function DiscoveryPanel() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [isError, setIsError] = useState(false);
+  const [typedIp, setTypedIp] = useState('');
 
   async function run() {
     setBusy(true);
@@ -57,6 +58,28 @@ export function DiscoveryPanel() {
       setFound(cameras);
       if (error) { setIsError(true); setStatus(error); }
       else setStatus(cameras.length ? `Found ${cameras.length}. Pick one.` : 'No cameras found.');
+    } catch (err) {
+      setIsError(true);
+      setStatus(`error: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Connect to the address typed in the field: check that something answers there, then select it like a click in the list.
+  async function connect(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setIsError(false);
+    setStatus(`Looking for a camera at ${typedIp.trim()}…`);
+    try {
+      const r = await window.api.discovery.check(typedIp);
+      if (!r.ok) { setIsError(true); setStatus(r.error); return; }
+      const cam = r.value;
+      setFound([...found.filter((c) => c.ip !== cam.ip), cam].sort((a, b) => byIp(a.ip, b.ip)));
+      await select(cam);
+      setTypedIp('');
+      setStatus(cam.uid ? `Connected to ${cam.ip} (camera ${cam.uid}).` : `Connected to ${cam.ip}. It has a video port open but did not give a camera ID.`);
     } catch (err) {
       setIsError(true);
       setStatus(`error: ${(err as Error).message}`);
@@ -76,9 +99,13 @@ export function DiscoveryPanel() {
   return (
     <section id="panel-discovery">
       <h2>3. Find on network</h2>
-      <p className="muted">Your selected camera is kept on top. Click a camera below to select it.</p>
+      <p className="muted">Your selected camera is kept on top. Click a camera below to select it, or type its IP address and click Connect.</p>
       <SelectedBox />
       <div className="row"><button id="disc-run" disabled={busy} onClick={run}>Discover</button></div>
+      <form id="disc-connect" className="row" onSubmit={connect}>
+        <input id="disc-ip" inputMode="decimal" autoComplete="off" spellCheck={false} placeholder="Camera IP, e.g. 192.168.1.50" aria-label="Camera IP address" value={typedIp} onChange={(e) => setTypedIp(e.target.value)} />
+        <button id="disc-connect-btn" type="submit" disabled={busy || !typedIp.trim()} title="Check this address and select the camera there">Connect</button>
+      </form>
       {found.length > 0 && (
         <div id="disc-tabs" className="tabs">
           <button type="button" className={`tab${active === 'cams' ? ' active' : ''}`} onClick={() => setTab('cams')}>Cameras ({cams.length})</button>

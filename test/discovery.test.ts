@@ -127,3 +127,27 @@ test('discoverCameras keeps the camera ID and MAC address that the hds source re
   assert.strictEqual(r.cameras[0].mac, 'FC:37:6D:1B:2D:8A');
   assert.deepStrictEqual(r.cameras[0].sources.sort(), ['hds', 'rtsp']);
 });
+
+import { checkCamera } from '../src/main/discovery/index';
+
+test('checkCamera: a camera that answers at the typed address comes back with its ID', async () => {
+  const asked: string[] = [];
+  const cam = await checkCamera(' 10.0.0.9 ', {
+    hds: async (ip) => { asked.push(ip); return [{ ip: '10.0.0.9', name: 'IPCAM', uid: 'SSAU-1', mac: 'FC:37' }, { ip: '10.0.0.77', uid: 'OTHER' }]; },
+    port: async () => true,
+  });
+  assert.deepStrictEqual(asked, ['10.0.0.9']);
+  assert.deepStrictEqual(cam, { ip: '10.0.0.9', sources: ['hds', 'rtsp'], name: 'IPCAM', uid: 'SSAU-1', mac: 'FC:37' });
+});
+
+test('checkCamera: a device with only the video port open is still found, without an ID', async () => {
+  assert.deepStrictEqual(await checkCamera('10.0.0.9', { hds: async () => [], port: async () => true }), { ip: '10.0.0.9', sources: ['rtsp'] });
+  assert.deepStrictEqual(await checkCamera('10.0.0.9', { hds: async () => { throw new Error('no socket'); }, port: async () => true }), { ip: '10.0.0.9', sources: ['rtsp'] });
+});
+
+test('checkCamera: nothing at the address, or not an address, is an error that says so', async () => {
+  await assert.rejects(checkCamera('10.0.0.9', { hds: async () => [], port: async () => false }), /10\.0\.0\.9/);
+  for (const bad of ['', 'camera', '10.0.0', '10.0.0.256', '10.0.0.9; rm', '010.0.0.9']) {
+    await assert.rejects(checkCamera(bad, { hds: async () => { throw new Error('must not ask'); }, port: async () => true }), /IP address/, bad);
+  }
+});
