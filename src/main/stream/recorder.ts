@@ -3,6 +3,8 @@ import path from 'node:path';
 import type { RecordingStatus } from '../../shared/types';
 
 // Saves the live view to a file. It uses the same fragmented MP4 pieces the live view gets, so the camera is not asked twice.
+// The stream holds the picture and, when the camera has a microphone, its sound.
+// The sound can be left out, from any moment on: it is then cut out of each piece before the piece is written.
 //
 // The file must be playable at every moment, whatever happens:
 // - it is written as fragmented MP4: each piece is complete in itself and nothing at the end of the file is needed to play it
@@ -32,26 +34,70 @@ export function createBoxSplitter(onBox: (type: string, box: Buffer) => void): (
   };
 }
 
-/** Finds a box by its path inside another box, e.g. ['traf', 'tfdt'] in a moof. */
-function find(box: Buffer, [type, ...rest]: string[]): Buffer | null {
+/** The boxes directly inside a box. */
+function* children(box: Buffer): Generator<{ type: string; box: Buffer }> {
   for (let at = HEADER; at + HEADER <= box.length;) {
     const size = box.readUInt32BE(at);
-    if (size < HEADER) return null;
-    if (box.toString('latin1', at + 4, at + 8) === type) {
-      const inner = box.subarray(at, at + size);
-      return rest.length ? find(inner, rest) : inner;
-    }
+    if (size < HEADER || at + size > box.length) return;
+    yield { type: box.toString('latin1', at + 4, at + 8), box: box.subarray(at, at + size) };
     at += size;
+  }
+}
+
+/** Finds a box by its path inside another box, e.g. ['mdia', 'mdhd'] in a trak. */
+function find(box: Buffer, [type, ...rest]: string[]): Buffer | null {
+  for (const child of children(box)) {
+    if (child.type === type) return rest.length ? find(child.box, rest) : child.box;
   }
   return null;
 }
 
-/** True when the first picture of this moof can be shown on its own (a keyframe). */
-export function startsWithKeyframe(moof: Buffer): boolean {
+/** One track of the stream: the picture, or the sound of the camera's microphone. */
+interface Track {
+  /** how many time units a second this track counts in */
+  timescale: bigint;
+  picture: boolean;
+}
+
+/** Reads the tracks from the header of the stream (the moov box), by track number. */
+function readTracks(moov: Buffer): Map<number, Track> {
+  const tracks = new Map<number, Track>();
+  for (const { type, box } of children(moov)) {
+    if (type !== 'trak') continue;
+    const tkhd = find(box, ['tkhd']);
+    const mdhd = find(box, ['mdia', 'mdhd']);
+    const hdlr = find(box, ['mdia', 'hdlr']);
+    if (!tkhd || !mdhd || !hdlr || hdlr.length < 20) continue;
+    // version 1 of these boxes has 64-bit dates in front of the number we want
+    const id = tkhd.readUInt32BE(tkhd[8] === 1 ? 28 : 20);
+    const timescale = BigInt(mdhd.readUInt32BE(mdhd[8] === 1 ? 28 : 20));
+    if (timescale > 0n) tracks.set(id, { timescale, picture: hdlr.toString('latin1', 16, 20) === 'vide' });
+  }
+  return tracks;
+}
+
+/** The part of a moof that belongs to one track. */
+interface Run { id: number; tfhd: Buffer; tfdt: Buffer | null; trun: Buffer | null }
+
+function runs(moof: Buffer): Run[] {
+  const out: Run[] = [];
+  for (const { type, box } of children(moof)) {
+    if (type !== 'traf') continue;
+    const tfhd = find(box, ['tfhd']);
+    if (tfhd && tfhd.length >= 16) out.push({ id: tfhd.readUInt32BE(12), tfhd, tfdt: find(box, ['tfdt']), trun: find(box, ['trun']) });
+  }
+  return out;
+}
+
+/**
+ * True when the first picture of this moof can be shown on its own (a keyframe).
+ * `isPicture` says which tracks hold pictures; without it every track counts (a stream with no sound).
+ */
+export function startsWithKeyframe(moof: Buffer, isPicture: (trackId: number) => boolean = () => true): boolean {
   const NOT_KEY = 0x00010000;
-  const trun = find(moof, ['traf', 'trun']);
-  const tfhd = find(moof, ['traf', 'tfhd']);
-  if (!trun || !tfhd) return false;
+  const run = runs(moof).find((x) => isPicture(x.id));
+  if (!run || !run.trun) return false;
+  const { trun, tfhd } = run;
   const tr = trun.readUInt32BE(8) & 0xffffff;
   const firstSample = 16 + (tr & 0x1 ? 4 : 0);
   if (tr & 0x4) return !(trun.readUInt32BE(firstSample) & NOT_KEY);
@@ -62,7 +108,83 @@ export function startsWithKeyframe(moof: Buffer): boolean {
   return !(tfhd.readUInt32BE(at) & NOT_KEY);
 }
 
-// The start time of a moof (tfdt box), as 64 or 32 bits depending on its version.
+/**
+ * Takes the sound out of one piece (a moof with its mdat): the sound's part of the moof and its bytes in the mdat are
+ * removed, and the picture is told where its bytes are now. Returns null when the piece has no sound in it or is not
+ * laid out the way this understands (then it is left as it is), and 'nothing' when only sound was in it.
+ */
+export function withoutSound(moof: Buffer, mdat: Buffer, isSound: (trackId: number) => boolean): [Buffer, Buffer] | 'nothing' | null {
+  const BASE_IS_MOOF = 0x020000;
+  /** where one run of samples lies, counted from the start of the moof, and where in the moof that is written down */
+  interface Span { sound: boolean; start: number; length: number; offsetField: number }
+  const spans: Span[] = [];
+  const cut: Array<[from: number, to: number]> = []; // the parts of the moof that go
+  const kept: Buffer[] = [];
+  let tracksKept = 0;
+  for (const { type, box } of children(moof)) {
+    const from = box.byteOffset - moof.byteOffset;
+    if (type !== 'traf') { kept.push(box); continue; }
+    const tfhd = find(box, ['tfhd']);
+    if (!tfhd || tfhd.length < 16) return null;
+    const tf = tfhd.readUInt32BE(8) & 0xffffff;
+    if (tf & 0x1 || !(tf & BASE_IS_MOOF)) return null; // places are not counted from the moof
+    const sound = isSound(tfhd.readUInt32BE(12));
+    const defaultSize = tf & 0x10 ? tfhd.readUInt32BE(16 + (tf & 0x2 ? 4 : 0) + (tf & 0x8 ? 4 : 0)) : null;
+    for (const child of children(box)) {
+      if (child.type !== 'trun') continue;
+      const trun = child.box;
+      const tr = trun.readUInt32BE(8) & 0xffffff;
+      const count = trun.readUInt32BE(12);
+      if (!(tr & 0x1)) return null;
+      let length = 0;
+      if (tr & 0x200) {
+        const step = (tr & 0x100 ? 4 : 0) + 4 + (tr & 0x400 ? 4 : 0) + (tr & 0x800 ? 4 : 0);
+        let at = 20 + (tr & 0x4 ? 4 : 0) + (tr & 0x100 ? 4 : 0);
+        if (count && at + (count - 1) * step + 4 > trun.length) return null; // sizes would run past the box
+        for (let i = 0; i < count; i++, at += step) length += trun.readUInt32BE(at);
+      } else if (defaultSize !== null) length = defaultSize * count;
+      else return null;
+      spans.push({ sound, start: trun.readInt32BE(16), length, offsetField: trun.byteOffset - moof.byteOffset + 16 });
+    }
+    if (sound) cut.push([from, from + box.length]);
+    else { kept.push(box); tracksKept++; }
+  }
+  if (!cut.length) return null;
+  if (!tracksKept) return 'nothing';
+  // Every run must lie inside this mdat, and no two may share bytes.
+  const dataStart = moof.length + HEADER;
+  const ordered = [...spans].sort((a, b) => a.start - b.start);
+  for (let i = 0; i < ordered.length; i++) {
+    const s = ordered[i];
+    if (s.start < dataStart || s.start + s.length > moof.length + mdat.length) return null;
+    if (i && s.start < ordered[i - 1].start + ordered[i - 1].length) return null;
+  }
+  const head = Buffer.alloc(HEADER);
+  moof.copy(head, 0, 0, HEADER);
+  const newMoof = Buffer.concat([head, ...kept]);
+  newMoof.writeUInt32BE(newMoof.length, 0);
+  const data: Buffer[] = [];
+  let at = dataStart; // in the old piece
+  let removed = 0;
+  for (const s of ordered) {
+    data.push(mdat.subarray(at - moof.length, s.start - moof.length)); // bytes no run claims stay
+    if (s.sound) removed += s.length;
+    else {
+      data.push(mdat.subarray(s.start - moof.length, s.start + s.length - moof.length));
+      const field = s.offsetField - cut.filter(([, to]) => to <= s.offsetField).reduce((n, [from, to]) => n + to - from, 0);
+      newMoof.writeInt32BE(s.start - removed - (moof.length - newMoof.length), field);
+    }
+    at = s.start + s.length;
+  }
+  data.push(mdat.subarray(at - moof.length));
+  const body = Buffer.concat(data);
+  const mdatHead = Buffer.alloc(HEADER);
+  mdatHead.writeUInt32BE(body.length + HEADER, 0);
+  mdatHead.write('mdat', 4, 'latin1');
+  return [newMoof, Buffer.concat([mdatHead, body])];
+}
+
+// The start time of one track's part of a moof (tfdt box), as 64 or 32 bits depending on its version.
 const getTime = (tfdt: Buffer): bigint => (tfdt[8] === 1 ? tfdt.readBigUInt64BE(12) : BigInt(tfdt.readUInt32BE(12)));
 const setTime = (tfdt: Buffer, time: bigint): void => {
   if (tfdt[8] === 1) tfdt.writeBigUInt64BE(time, 12);
@@ -158,7 +280,10 @@ interface OpenFile {
   out: fs.WriteStream;
   /** resolves when the file is closed, whether or not writing worked */
   closed: Promise<void>;
-  startTime: bigint;
+  /** The moment the file begins, counted in one track's time units. Every track is shifted back by this same moment, so picture and sound stay together. */
+  origin: { time: bigint; timescale: bigint } | null;
+  /** how much is taken off the times of each track (by track number) */
+  shift: Map<number, bigint>;
   mediaBytes: number;
   startedAt: number;
   /** the newest piece, not written yet (see the top of this file) */
@@ -177,9 +302,11 @@ export interface RecorderOptions {
 
 export function createRecorder({ dir, send, tidy }: RecorderOptions) {
   let wanted = false; // the user pressed Record and has not ended it
+  let sound = true; // put the microphone's sound in the file; can be changed while recording
   let streaming = false;
   let wroteAny = false;
   let init: Buffer[] = [];
+  let tracks = new Map<number, Track>();
   let moof: Buffer | null = null;
   let feed: (chunk: Buffer) => void = () => {};
   let file: OpenFile | null = null;
@@ -191,6 +318,7 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
     recording: wanted,
     startedAt: file?.startedAt,
     saving: saving.size > 0,
+    sound,
     file: last ? path.basename(last) : undefined,
     error,
   });
@@ -204,7 +332,7 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
     tell();
   }
 
-  function openFile(startTime: bigint): void {
+  function openFile(): void {
     fs.mkdirSync(dir, { recursive: true });
     const now = new Date();
     const two = (n: number) => String(n).padStart(2, '0');
@@ -213,7 +341,7 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
     for (let n = 2; fs.existsSync(target); n++) target = path.join(dir, `${name}-${n}.mp4`);
     fs.closeSync(fs.openSync(target, 'wx')); // take the name now, so the next recording cannot pick it too
     const out = fs.createWriteStream(target, { flush: true }); // flush: on the disk before it counts as closed
-    const mine: OpenFile = { path: target, out, startTime, mediaBytes: 0, startedAt: now.getTime(), held: null, syncedAt: Date.now(), failed: false, closed: new Promise((resolve) => { out.once('close', resolve); }) };
+    const mine: OpenFile = { path: target, out, origin: null, shift: new Map(), mediaBytes: 0, startedAt: now.getTime(), held: null, syncedAt: Date.now(), failed: false, closed: new Promise((resolve) => { out.once('close', resolve); }) };
     out.on('error', (err) => {
       mine.failed = true;
       if (file === mine) fail(err);
@@ -255,23 +383,51 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
     last = f.path;
   }
 
-  function writeFragment(head: Buffer, data: Buffer): void {
-    const copy = Buffer.from(head); // the times are changed below
-    const tfdt = find(copy, ['traf', 'tfdt']);
-    if (!tfdt) return;
+  function writeFragment(head: Buffer, body: Buffer): void {
+    let copy: Buffer = Buffer.from(head); // the times are changed below
+    let data = body;
+    const parts = runs(copy).filter((x): x is Run & { tfdt: Buffer } => x.tfdt !== null);
+    if (!parts.length) return;
     if (!file) {
-      if (!startsWithKeyframe(copy)) return; // a video can only begin at a keyframe
-      openFile(getTime(tfdt));
+      // A video can only begin at a keyframe of the picture; sound alone does not start one.
+      if (!startsWithKeyframe(copy, tracks.size ? (id) => tracks.get(id)?.picture === true : undefined)) return;
+      openFile();
+      // The file begins where the earliest track of this first piece begins.
+      const f = file!;
+      for (const part of parts) {
+        const track = tracks.get(part.id);
+        if (!track) continue;
+        const time = getTime(part.tfdt);
+        if (!f.origin || time * f.origin.timescale < f.origin.time * track.timescale) f.origin = { time, timescale: track.timescale };
+      }
     }
     const f = file!;
-    setTime(tfdt, getTime(tfdt) - f.startTime);
+    for (const part of parts) {
+      const time = getTime(part.tfdt);
+      let shift = f.shift.get(part.id);
+      if (shift === undefined) {
+        const track = tracks.get(part.id);
+        // Without a header to go by, a track simply begins at zero.
+        shift = track && f.origin ? (f.origin.time * track.timescale) / f.origin.timescale : time;
+        f.shift.set(part.id, shift);
+      }
+      setTime(part.tfdt, time > shift ? time - shift : 0n);
+    }
+    if (!sound) {
+      const stripped = withoutSound(copy, data, (id) => tracks.get(id)?.picture === false);
+      if (stripped === 'nothing') return;
+      if (stripped) [copy, data] = stripped;
+    }
     writeHeld(f);
     f.held = Buffer.concat([copy, data]);
     if (f.out.writableLength > MAX_UNWRITTEN_BYTES) fail(new Error('the disk is too slow'));
   }
 
   function onBox(type: string, box: Buffer): void {
-    if (type === 'ftyp' || type === 'moov') init.push(Buffer.from(box));
+    if (type === 'ftyp' || type === 'moov') {
+      init.push(Buffer.from(box));
+      if (type === 'moov') tracks = readTracks(box);
+    }
     else if (type === 'moof') moof = box;
     else if (type === 'mdat' && moof) {
       const head = moof;
@@ -291,6 +447,7 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
       endStream();
       streaming = true;
       init = [];
+      tracks = new Map();
       moof = null;
       feed = createBoxSplitter(onBox);
     },
@@ -320,6 +477,11 @@ export function createRecorder({ dir, send, tidy }: RecorderOptions) {
         }
       }
       await Promise.all(saving);
+    },
+    /** Whether the microphone's sound goes into the file. Works at once, also in the middle of a recording. */
+    setSound(on: boolean): void {
+      sound = on;
+      tell();
     },
     busy: (): boolean => wanted || saving.size > 0,
     lastFile: (): string | null => last,

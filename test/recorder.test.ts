@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createBoxSplitter, createRecorder, repairRecordings, startsWithKeyframe } from '../src/main/stream/recorder';
-import { resolveBinary, tidyMp4 } from '../src/main/stream/ffmpeg';
+import { buildFfmpegArgs, resolveBinary, tidyMp4 } from '../src/main/stream/ffmpeg';
+import { hasAacSound } from '../src/renderer/lib/player';
 import type { RecordingStatus } from '../src/shared/types';
 
 const box = (type: string, ...parts: Buffer[]) => {
@@ -184,6 +185,48 @@ test('repair without a recordings folder does nothing', async () => {
   await repairRecordings(path.join(os.tmpdir(), 'no-such-folder-here'), async () => true, 1);
 });
 
+// A stream with picture (track 1, 1000 ticks a second) and sound (track 2, 48000 ticks a second).
+const trak = (id: number, timescale: number, kind: string) => box('trak',
+  box('tkhd', u32(0, 0, 0, id)),
+  box('mdia', box('mdhd', u32(0, 0, 0, timescale)), box('hdlr', u32(0, 0), Buffer.from(kind, 'latin1'))));
+const AV_INIT = Buffer.concat([box('ftyp', u32(1)), box('moov', trak(1, 1000, 'vide'), trak(2, 48000, 'soun'))]);
+const traf = (id: number, time: number, key: boolean) => box('traf',
+  box('tfhd', u32(0x020000, id)),
+  box('tfdt', u32(0x01000000, 0, time)),
+  box('trun', u32(0x000005, 1, 0, key ? 0x02000000 : 0x01010000)));
+const avFrag = (tracks: Array<[id: number, time: number, key?: boolean]>, data = 'x') => Buffer.concat([
+  box('moof', box('mfhd', u32(0, 1)), ...tracks.map(([id, time, key]) => traf(id, time, key ?? true))),
+  box('mdat', Buffer.from(data)),
+]);
+
+test('with sound: starts at a picture keyframe, and picture and sound are shifted by the same amount', async (t) => {
+  const { rec, files, read } = setup(t);
+  rec.newStream(); rec.push(AV_INIT); rec.start();
+  rec.push(avFrag([[2, 96000]], 'sound only'));                // sound alone cannot start a video
+  rec.push(avFrag([[2, 144000], [1, 3020, false]], 'no key')); // picture, but not a keyframe (the sound flags must not count)
+  rec.push(avFrag([[1, 5000, true], [2, 239040]], 'start'));   // picture at 5.000 s, sound at 4.980 s
+  rec.push(avFrag([[2, 242112]], 'more sound'));
+  rec.push(avFrag([[1, 5050, false], [2, 245184]], 'next'));
+  rec.push(avFrag([[2, 248256]], 'held back'));
+  await rec.stop();
+  assert.ok(read(files()[0]).equals(Buffer.concat([
+    AV_INIT,
+    avFrag([[1, 20, true], [2, 0]], 'start'), // the sound began 20 ms before the picture, and still does
+    avFrag([[2, 3072]], 'more sound'),
+    avFrag([[1, 70, false], [2, 6144]], 'next'),
+    avFrag([[2, 9216]], 'held back'),
+  ])));
+});
+
+test('with sound: a sound track that only begins later is lined up with the picture', async (t) => {
+  const { rec, files, read } = setup(t);
+  rec.newStream(); rec.push(AV_INIT); rec.start();
+  rec.push(avFrag([[1, 5000, true]]));
+  rec.push(avFrag([[1, 5050, false], [2, 242400]])); // 5.050 s
+  await rec.stop();
+  assert.ok(read(files()[0]).equals(Buffer.concat([AV_INIT, avFrag([[1, 0, true]]), avFrag([[1, 50, false], [2, 2400]])])));
+});
+
 const ffmpeg = resolveBinary('ffmpeg');
 const hasFfmpeg = spawnSync(ffmpeg, ['-version']).status === 0;
 test('real ffmpeg video recorded midway becomes a normal MP4 of the right length', { skip: !hasFfmpeg }, async (t) => {
@@ -210,4 +253,118 @@ test('real ffmpeg video recorded midway becomes a normal MP4 of the right length
   assert.ok(Math.abs(Number(start_time)) < 0.1, start_time);
   assert.ok(Number(duration) > 1.9 && Number(duration) < 3.2, duration);
   assert.strictEqual(spawnSync(ffmpeg, ['-v', 'error', '-i', file, '-f', 'null', '-']).stderr.toString(), '');
+});
+
+test('real ffmpeg video with sound, recorded midway, keeps both and keeps them together', { skip: !hasFfmpeg }, async (t) => {
+  const { rec, dir, files } = setup(t, tidyMp4);
+  // The output part of the arguments the app really uses, fed from a test picture and a test tone.
+  const out = buildFfmpegArgs('x', { codec: 'hevc' });
+  const r = spawnSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=6', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000:duration=6',
+    ...out.slice(out.indexOf('x') + 1)], { maxBuffer: 1 << 28 });
+  if (r.status !== 0) { t.skip(`this ffmpeg cannot make the test video: ${r.stderr}`); return; }
+  const pieces: Buffer[] = [];
+  createBoxSplitter((_type, b) => pieces.push(b))(r.stdout);
+  rec.newStream();
+  const mid = Math.floor(pieces.length / 2);
+  pieces.slice(0, mid).forEach((p) => rec.push(p));
+  rec.start();
+  pieces.slice(mid).forEach((p) => rec.push(p));
+  await rec.stop();
+  const file = path.join(dir, 'out', files()[0]);
+  const info = spawnSync(resolveBinary('ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,start_time,duration', '-of', 'json', file]);
+  const streams = JSON.parse(info.stdout.toString()).streams as Array<{ codec_type: string; codec_name: string; start_time: string; duration: string }>;
+  const video = streams.find((x) => x.codec_type === 'video')!;
+  const audio = streams.find((x) => x.codec_type === 'audio')!;
+  assert.strictEqual(video.codec_name, 'h264');
+  assert.strictEqual(audio.codec_name, 'aac');
+  for (const x of [video, audio]) {
+    assert.ok(Number(x.start_time) >= 0 && Number(x.start_time) < 0.15, `${x.codec_type} starts at ${x.start_time}`);
+    assert.ok(Number(x.duration) > 1.8 && Number(x.duration) < 3.3, `${x.codec_type} lasts ${x.duration}`);
+  }
+  const end = (x: typeof video) => Number(x.start_time) + Number(x.duration);
+  assert.ok(Math.abs(end(video) - end(audio)) < 0.2, `picture ends at ${end(video)}, sound at ${end(audio)}`);
+  assert.strictEqual(spawnSync(ffmpeg, ['-v', 'error', '-i', file, '-f', 'null', '-']).stderr.toString(), '');
+});
+
+test('the live player is told about the sound, and only when there is some', () => {
+  const make = (audio: string[]) => spawnSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=10:duration=1', ...audio,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1'], { maxBuffer: 1 << 26 });
+  const withSound = make(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000:duration=1']);
+  const silent = make([]); // a camera with no microphone: the same arguments must still work
+  if (!hasFfmpeg || withSound.status !== 0) return;
+  assert.strictEqual(silent.status, 0, String(silent.stderr));
+  assert.strictEqual(hasAacSound(withSound.stdout), true);
+  assert.strictEqual(hasAacSound(silent.stdout), false);
+});
+
+// Pieces laid out the way ffmpeg writes them: each track says where its bytes are in the mdat and how long each sample is.
+function realFrag(tracks: Array<{ id: number; time: number; key?: boolean; data: string }>): Buffer {
+  const build = (offsets: number[]) => box('moof', box('mfhd', u32(0, 1)), ...tracks.map((t, i) => box('traf',
+    box('tfhd', u32(0x020000, t.id)),
+    box('tfdt', u32(0x01000000, 0, t.time)),
+    box('trun', u32(0x000205, 1, offsets[i], t.key === false ? 0x01010000 : 0x02000000, t.data.length)))));
+  const moofSize = build(tracks.map(() => 0)).length;
+  let at = moofSize + 8;
+  const offsets = tracks.map((t) => { const here = at; at += t.data.length; return here; });
+  return Buffer.concat([build(offsets), box('mdat', Buffer.from(tracks.map((t) => t.data).join('')))]);
+}
+
+test('sound can be switched off and on while recording: the sound in between is not in the file at all', async (t) => {
+  const { rec, files, read, seen } = setup(t);
+  rec.newStream(); rec.push(AV_INIT); rec.start();
+  rec.push(realFrag([{ id: 2, time: 0, data: 'SOUND-1' }, { id: 1, time: 0, data: 'picture-1' }]));
+  rec.setSound(false);
+  assert.strictEqual(seen.at(-1)!.sound, false);
+  rec.push(realFrag([{ id: 2, time: 2400, data: 'SECRET-2' }, { id: 1, time: 50, key: false, data: 'picture-2' }]));
+  rec.push(realFrag([{ id: 2, time: 4800, data: 'SECRET-3' }])); // a piece with only sound
+  rec.push(realFrag([{ id: 1, time: 100, key: false, data: 'picture-3' }, { id: 2, time: 7200, data: 'SECRET-4' }]));
+  rec.setSound(true);
+  rec.push(realFrag([{ id: 2, time: 9600, data: 'SOUND-5' }, { id: 1, time: 150, key: false, data: 'picture-5' }]));
+  await rec.stop();
+  const got = read(files()[0]);
+  assert.ok(!got.includes('SECRET'));
+  assert.ok(got.equals(Buffer.concat([
+    AV_INIT,
+    realFrag([{ id: 2, time: 0, data: 'SOUND-1' }, { id: 1, time: 0, data: 'picture-1' }]),
+    realFrag([{ id: 1, time: 50, key: false, data: 'picture-2' }]),
+    realFrag([{ id: 1, time: 100, key: false, data: 'picture-3' }]),
+    realFrag([{ id: 2, time: 9600, data: 'SOUND-5' }, { id: 1, time: 150, key: false, data: 'picture-5' }]),
+  ])));
+});
+
+test('a recording can begin with the sound switched off', async (t) => {
+  const { rec, files, read } = setup(t);
+  rec.setSound(false);
+  rec.newStream(); rec.push(AV_INIT); rec.start();
+  rec.push(realFrag([{ id: 2, time: 240000, data: 'SECRET' }, { id: 1, time: 5000, data: 'picture' }]));
+  await rec.stop();
+  assert.ok(read(files()[0]).equals(Buffer.concat([AV_INIT, realFrag([{ id: 1, time: 0, data: 'picture' }])])));
+});
+
+test('real ffmpeg video: sound off for the middle part leaves a clean file with a silent middle', { skip: !hasFfmpeg }, async (t) => {
+  const { rec, dir, files } = setup(t, tidyMp4);
+  const out = buildFfmpegArgs('x', { codec: 'hevc' });
+  const r = spawnSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=9', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000:duration=9',
+    ...out.slice(out.indexOf('x') + 1)], { maxBuffer: 1 << 28 });
+  if (r.status !== 0) { t.skip(`this ffmpeg cannot make the test video: ${r.stderr}`); return; }
+  const pieces: Buffer[] = [];
+  createBoxSplitter((_type, b) => pieces.push(b))(r.stdout);
+  rec.newStream(); rec.start();
+  const third = Math.floor(pieces.length / 3);
+  pieces.slice(0, third).forEach((p) => rec.push(p));
+  rec.setSound(false);
+  pieces.slice(third, 2 * third).forEach((p) => rec.push(p));
+  rec.setSound(true);
+  pieces.slice(2 * third).forEach((p) => rec.push(p));
+  await rec.stop();
+  const file = path.join(dir, 'out', files()[0]);
+  assert.strictEqual(spawnSync(ffmpeg, ['-v', 'error', '-i', file, '-f', 'null', '-']).stderr.toString(), '');
+  const probe = (args: string[]) => spawnSync(resolveBinary('ffprobe'), ['-v', 'error', ...args, file]).stdout.toString();
+  const video = JSON.parse(probe(['-select_streams', 'v', '-show_entries', 'stream=duration,nb_frames', '-of', 'json'])).streams[0];
+  assert.ok(Number(video.nb_frames) >= 88, `the picture is whole: ${video.nb_frames} frames`);
+  // Where there is sound: none between about second 3.5 and second 5.5, sound before and after.
+  const times = probe(['-select_streams', 'a', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0']).split('\n').filter(Boolean).map(Number);
+  const between = (a: number, b: number) => times.filter((x) => x >= a && x < b).length;
+  assert.ok(between(0.5, 2.5) > 50 && between(6.5, 8.5) > 50, `sound before and after: ${between(0.5, 2.5)}, ${between(6.5, 8.5)}`);
+  assert.strictEqual(between(3.5, 5.5), 0);
 });

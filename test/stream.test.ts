@@ -50,10 +50,11 @@ test('buildFfmpegArgs contains -rtsp_transport tcp and -fflags nobuffer and ends
   assert.strictEqual(args[args.indexOf('-i') + 1], 'rtsp://10.0.0.7:554/11');
 });
 
-test('buildFfmpegArgs copies h264 and drops audio', () => {
+test('buildFfmpegArgs copies h264 and converts the sound to AAC', () => {
   const args = buildFfmpegArgs('rtsp://x/11', { codec: 'h264' });
   assert.strictEqual(args[args.indexOf('-c:v') + 1], 'copy');
-  assert.ok(args.includes('-an'));
+  assert.ok(!args.includes('-an'));
+  assert.strictEqual(args[args.indexOf('-c:a') + 1], 'aac');
   assert.ok(args.join(' ').includes('frag_keyframe+empty_moov+default_base_moof'));
 });
 

@@ -21,6 +21,15 @@ export function codecFromInit(bytes: Uint8Array): string | null {
   return null;
 }
 
+/** True when the stream also carries AAC sound (an mp4a box in the init segment). */
+export function hasAacSound(bytes: Uint8Array): boolean {
+  const tag = [0x6d, 0x70, 0x34, 0x61]; // 'mp4a'
+  for (let i = 0; i + 4 <= bytes.length; i++) {
+    if (tag.every((v, k) => bytes[i + k] === v)) return true;
+  }
+  return false;
+}
+
 interface Session { ws: WebSocket; video: HTMLVideoElement }
 let current: Session | null = null;
 
@@ -89,7 +98,7 @@ export function play({ video, port, token, onStatus }: PlayOptions): void {
   function openBuffer(first: Uint8Array): boolean {
     const detected = codecFromInit(first);
     if (detected === 'hevc') { fail('camera sent HEVC, which this player cannot decode'); return false; }
-    const type = `video/mp4; codecs="${detected || FALLBACK_CODEC}"`;
+    const type = `video/mp4; codecs="${detected || FALLBACK_CODEC}${hasAacSound(first) ? ', mp4a.40.2' : ''}"`;
     if (!MediaSource.isTypeSupported(type)) { fail(`unsupported codec ${type}`); return false; }
     const buffer = mediaSource.addSourceBuffer(type);
     sb = buffer;

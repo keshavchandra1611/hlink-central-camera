@@ -95,8 +95,10 @@ export function buildFfmpegArgs(url: string, { codec, encoder = 'libx264' }: { c
     args.push(...encodeArgs(encoder));
   }
   // Send a small piece every ~50 ms instead of one per keyframe (that made the video arrive in 1.5 s bursts).
+  // The camera's microphone, if it has one, as AAC: MP4 cannot hold the phone-style sound (G.711) cameras send.
+  // The sound is for recordings, and for the live view when its Sound button is on.
   args.push(
-    '-an', '-flush_packets', '1', '-muxdelay', '0', '-muxpreload', '0', '-frag_duration', '50000',
+    '-c:a', 'aac', '-ar', '48000', '-ac', '1', '-b:a', '64k', '-flush_packets', '1', '-muxdelay', '0', '-muxpreload', '0', '-frag_duration', '50000',
     '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1',
   );
   return args;

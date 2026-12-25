@@ -23,8 +23,16 @@ export function LiveVideoTab() {
   const [user, setUser] = useState('');
   const [pass, setPass] = useState('');
   const [playing, setPlaying] = useState(false);
-  const [rec, setRec] = useState<RecordingStatus>({ recording: false, saving: false });
+  const [rec, setRec] = useState<RecordingStatus>({ recording: false, saving: false, sound: false });
   const [now, setNow] = useState(0);
+  // Sound of the camera's microphone in the live view. Off until asked for: a camera next to the speakers would howl.
+  const [sound, setSound] = useState(false);
+  useEffect(() => { window.api.settings.get<boolean>('liveSound').then((on) => setSound(on === true)).catch(() => {}); }, []);
+  function toggleSound() {
+    const on = !sound;
+    setSound(on);
+    window.api.settings.set('liveSound', on).catch(() => {});
+  }
 
   useEffect(() => onRecordingStatus((s) => { setNow(Date.now()); setRec(s); }), []);
   useEffect(() => {
@@ -100,6 +108,14 @@ export function LiveVideoTab() {
     say('');
   }
 
+  // The microphone in the recording, off until asked for. Separate from the Listen button, which is only for listening.
+  useEffect(() => { window.api.settings.get<boolean>('recordSound').then((on) => setRec((r) => ({ ...r, sound: on === true }))).catch(() => {}); }, []);
+  function toggleRecordSound() {
+    const on = !rec.sound;
+    setRec((r) => ({ ...r, sound: on }));
+    window.api.recording.setSound(on).catch((err: Error) => setRec((r) => ({ ...r, error: err.message })));
+  }
+
   function toggleRecording() {
     const call = rec.recording ? window.api.recording.stop() : window.api.recording.start();
     call.catch((err: Error) => setRec((r) => ({ ...r, error: err.message })));
@@ -129,7 +145,9 @@ export function LiveVideoTab() {
       <div className="row">
         <button id="live-start" disabled={running} onClick={start}>Start</button>
         <button id="live-stop" disabled={!running} onClick={stop}>Stop</button>
-        <button id="live-record" className={rec.recording ? 'danger' : undefined} disabled={!rec.recording && !playing} onClick={toggleRecording} title="Save the live video to a file (without sound)">{rec.recording ? '■ Stop recording' : '● Record'}</button>
+        <button id="live-record" className={rec.recording ? 'danger' : undefined} disabled={!rec.recording && !playing} onClick={toggleRecording} title="Save the live video to a file, with the sound of the camera's microphone">{rec.recording ? '■ Stop recording' : '● Record'}</button>
+        <button id="live-record-sound" aria-pressed={rec.sound} onClick={toggleRecordSound} title="Put the camera's microphone in the recording. You can switch this while recording: the file has no sound for the time it was off.">{rec.sound ? '🎙 Mic in recording: on' : '🎙 Mic in recording: off'}</button>
+        <button id="live-sound" aria-pressed={sound} onClick={toggleSound} title="Hear the camera's microphone in the live view">{sound ? '🔊 Listen: on' : '🔇 Listen: off'}</button>
         <button id="live-full" onClick={fullscreen} title="Show the video full screen (Esc to leave, or double-click the video)">Full screen</button>
         <span id="live-camera" className="muted">{ip ? `Camera: ${ip}` : 'No camera selected'}</span>
       </div>
@@ -140,11 +158,11 @@ export function LiveVideoTab() {
           <button type="submit">Save and retry</button>
         </form>
       )}
-      <video id="live-video" ref={video} muted autoPlay playsInline onDoubleClick={fullscreen} />
+      <video id="live-video" ref={video} muted={!sound} autoPlay playsInline onDoubleClick={fullscreen} />
       <p id="live-status" className={`muted${isError ? ' error' : ''}`} role="status">{status}</p>
       {(rec.recording || rec.saving || rec.file || rec.error) && (
         <div id="live-recording" className="row">
-          {rec.recording && <span className="error">{rec.startedAt ? `● Recording ${clock(now - rec.startedAt)}` : '● Waiting for video…'}</span>}
+          {rec.recording && <span className="error">{rec.startedAt ? `● Recording ${clock(now - rec.startedAt)}${rec.sound ? '' : ' · without sound'}` : '● Waiting for video…'}</span>}
           {rec.saving && <span className="muted">Saving the recording…</span>}
           {rec.error && <span className="error" role="alert">{rec.error}</span>}
           {rec.file && <span className="muted">Saved: {rec.file}</span>}

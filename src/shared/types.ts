@@ -53,6 +53,8 @@ export interface RecordingStatus {
   startedAt?: number;
   /** a finished file is still being saved */
   saving: boolean;
+  /** the microphone's sound goes into the file */
+  sound: boolean;
   /** name of the last saved file */
   file?: string;
   error?: string;
@@ -228,6 +230,8 @@ export interface Api {
   recording: {
     start(): Promise<void>;
     stop(): Promise<void>;
+    /** Whether the microphone's sound goes into the file. Can be changed while recording; remembered. */
+    setSound(on: boolean): Promise<void>;
     /** Shows the last saved recording in Finder / Explorer / the file manager. */
     reveal(): Promise<void>;
     onStatus(cb: (status: RecordingStatus) => void): void;

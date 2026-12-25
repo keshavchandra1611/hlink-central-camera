@@ -89,6 +89,7 @@ function registerSettingsIpc(): void {
     hdsRun += 1; // cancel any running camera search
     const theme = settings.get('theme');
     settings.clear();
+    if (recorder) recorder.setSound(false);
     if (theme) settings.set('theme', theme); // the look of the app is not camera data, keep it
   });
 
@@ -116,6 +117,11 @@ function registerSettingsIpc(): void {
   recorder = rec;
   ipcMain.handle('recording:start', () => rec.start());
   ipcMain.handle('recording:stop', () => rec.stop());
+  rec.setSound(settings.get('recordSound') === true); // off until the user turns it on
+  ipcMain.handle('recording:setSound', (_e, on: unknown) => {
+    rec.setSound(on === true);
+    settings.set('recordSound', on === true);
+  });
   ipcMain.handle('recording:reveal', () => {
     const file = rec.lastFile();
     if (file) shell.showItemInFolder(file);
